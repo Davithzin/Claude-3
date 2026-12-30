@@ -424,4 +424,251 @@ jobs:
                                   .setPassword(TURN_SENHA)
                                   .createIceServer());
                       }
-      
+                  }
+                  PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(servidores);
+                  config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+
+                  conexao = fabrica.createPeerConnection(config, new PeerConnection.Observer() {
+                      @Override public void onSignalingChange(PeerConnection.SignalingState s) { }
+                      @Override public void onIceConnectionChange(PeerConnection.IceConnectionState s) {
+                          if (s == PeerConnection.IceConnectionState.CONNECTED) avisar("Conectado ✅");
+                          if (s == PeerConnection.IceConnectionState.FAILED)
+                              avisar("A rede bloqueou a conexão. Confira os dados do TURN.");
+                          if (s == PeerConnection.IceConnectionState.DISCONNECTED) avisar("Conexão perdida");
+                      }
+                      @Override public void onIceConnectionReceivingChange(boolean b) { }
+                      @Override public void onIceGatheringChange(PeerConnection.IceGatheringState s) {
+                          if (s == PeerConnection.IceGatheringState.COMPLETE) {
+                              principal.post(() -> mandar(tipoResposta));
+                          }
+                      }
+                      @Override public void onIceCandidate(IceCandidate c) { }
+                      @Override public void onIceCandidatesRemoved(IceCandidate[] c) { }
+                      @Override public void onAddStream(MediaStream s) { }
+                      @Override public void onRemoveStream(MediaStream s) { }
+                      @Override public void onDataChannel(DataChannel d) { }
+                      @Override public void onRenegotiationNeeded() { }
+                      @Override public void onAddTrack(RtpReceiver receptor, MediaStream[] fluxos) {
+                          if (receptor.track() instanceof VideoTrack) {
+                              VideoTrack recebido = (VideoTrack) receptor.track();
+                              principal.post(() -> recebido.addSink(visor));
+                          }
+                      }
+                  });
+              }
+
+              // envia a descrição já com os endereços de rede incluídos
+              private void mandar(String tipo) {
+                  if (enviado || conexao == null || conexao.getLocalDescription() == null) return;
+                  enviado = true;
+                  sinal.enviar(tipo, conexao.getLocalDescription().description);
+              }
+
+              private void oferecer() {
+                  novaConexao("offer");
+                  conexao.addTrack(voz, Collections.singletonList("dx"));
+                  RtpSender envio = conexao.addTrack(video, Collections.singletonList("dx"));
+                  RtpParameters p = envio.getParameters();
+                  p.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE;
+                  for (RtpParameters.Encoding e : p.encodings) {
+                      e.maxBitrateBps = 4_000_000;
+                      e.maxFramerate = 30;
+                  }
+                  envio.setParameters(p);
+                  conexao.createOffer(new Passo(oferta -> {
+                      conexao.setLocalDescription(new Passo(null), oferta);
+                      principal.postDelayed(() -> mandar("offer"), 4000);
+                  }), new MediaConstraints());
+              }
+
+              private void responder(String sdp) {
+                  novaConexao("answer");
+                  conexao.setRemoteDescription(new Passo(null),
+                          new SessionDescription(SessionDescription.Type.OFFER, sdp));
+                  conexao.addTrack(voz, Collections.singletonList("dx"));
+                  conexao.createAnswer(new Passo(resposta -> {
+                      conexao.setLocalDescription(new Passo(null), resposta);
+                      principal.postDelayed(() -> mandar("answer"), 4000);
+                  }), new MediaConstraints());
+              }
+
+              private interface Criado {
+                  void pronto(SessionDescription descricao);
+              }
+
+              private class Passo implements SdpObserver {
+                  private final Criado criado;
+
+                  Passo(Criado criado) {
+                      this.criado = criado;
+                  }
+
+                  @Override public void onCreateSuccess(SessionDescription d) {
+                      principal.post(() -> {
+                          if (criado != null) criado.pronto(d);
+                      });
+                  }
+                  @Override public void onSetSuccess() { }
+                  @Override public void onCreateFailure(String e) { avisar("Erro ao criar: " + e); }
+                  @Override public void onSetFailure(String e) { avisar("Erro ao aplicar: " + e); }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  CapturaService.aoMutar = null;
+                  CapturaService.pronto = null;
+                  if (sinal != null) sinal.fechar();
+                  if (captura != null) {
+                      try {
+                          captura.stopCapture();
+                      } catch (Exception ignorado) { }
+                  }
+                  if (conexao != null) conexao.dispose();
+                  conexao = null;
+                  if (visor != null) visor.release();
+                  stopService(new Intent(this, CapturaService.class));
+                  super.onDestroy();
+              }
+          }
+          FIM
+          cat > app/src/main/java/com/dx/telasom/Sinal.java <<'FIM'
+          package com.dx.telasom;
+
+          import android.util.Base64;
+
+          import org.json.JSONObject;
+
+          import java.io.BufferedReader;
+          import java.io.ByteArrayInputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.zip.GZIPInputStream;
+          import java.util.zip.GZIPOutputStream;
+
+          // troca de mensagens entre os dois celulares pelo serviço público ntfy.sh
+          class Sinal {
+              interface Ouvinte {
+                  void conectado();
+                  void recebido(String tipo, String dados);
+                  void erro(String texto);
+              }
+
+              private final String endereco;
+              private final Ouvinte ouvinte;
+              private final ExecutorService envio = Executors.newSingleThreadExecutor();
+              private volatile boolean ativo = true;
+
+              Sinal(String codigo, Ouvinte ouvinte) {
+                  this.endereco = "https://ntfy.sh/dxtela-" + codigo;
+                  this.ouvinte = ouvinte;
+                  new Thread(this::escutar).start();
+              }
+
+              private void escutar() {
+                  while (ativo) {
+                      try {
+                          HttpURLConnection c = (HttpURLConnection) new URL(endereco + "/json").openConnection();
+                          c.setReadTimeout(90000);
+                          try (BufferedReader r = new BufferedReader(
+                                  new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                              String linha;
+                              while (ativo && (linha = r.readLine()) != null) {
+                                  JSONObject o = new JSONObject(linha);
+                                  String evento = o.optString("event");
+                                  if (evento.equals("open")) ouvinte.conectado();
+                                  if (evento.equals("message")) {
+                                      JSONObject m = new JSONObject(o.getString("message"));
+                                      String d = m.optString("d");
+                                      ouvinte.recebido(m.getString("t"), d.isEmpty() ? "" : abrir(d));
+                                  }
+                              }
+                          }
+                      } catch (Exception e) {
+                          if (ativo) ouvinte.erro("Sem conexão com o servidor: " + e.getMessage());
+                      }
+                      try {
+                          Thread.sleep(2000);
+                      } catch (InterruptedException e) {
+                          return;
+                      }
+                  }
+              }
+
+              void enviar(String tipo, String dados) {
+                  if (!ativo) return;
+                  envio.execute(() -> {
+                      try {
+                          JSONObject m = new JSONObject();
+                          m.put("t", tipo);
+                          if (!dados.isEmpty()) m.put("d", fechar(dados));
+                          HttpURLConnection c = (HttpURLConnection) new URL(endereco).openConnection();
+                          c.setRequestMethod("POST");
+                          c.setDoOutput(true);
+                          c.setRequestProperty("Cache", "no");
+                          try (OutputStream s = c.getOutputStream()) {
+                              s.write(m.toString().getBytes(StandardCharsets.UTF_8));
+                          }
+                          int codigo = c.getResponseCode();
+                          if (codigo != 200) ouvinte.erro("O servidor recusou a mensagem: " + codigo);
+                          c.disconnect();
+                      } catch (Exception e) {
+                          ouvinte.erro("Falha ao enviar: " + e.getMessage());
+                      }
+                  });
+              }
+
+              void fechar() {
+                  ativo = false;
+                  envio.shutdown();
+              }
+
+              private static String fechar(String texto) throws IOException {
+                  ByteArrayOutputStream saida = new ByteArrayOutputStream();
+                  try (GZIPOutputStream z = new GZIPOutputStream(saida)) {
+                      z.write(texto.getBytes(StandardCharsets.UTF_8));
+                  }
+                  return Base64.encodeToString(saida.toByteArray(), Base64.NO_WRAP);
+              }
+
+              private static String abrir(String texto) throws IOException {
+                  byte[] bytes = Base64.decode(texto, Base64.NO_WRAP);
+                  try (InputStream z = new GZIPInputStream(new ByteArrayInputStream(bytes))) {
+                      ByteArrayOutputStream saida = new ByteArrayOutputStream();
+                      byte[] parte = new byte[1024];
+                      int n;
+                      while ((n = z.read(parte)) > 0) saida.write(parte, 0, n);
+                      return saida.toString("UTF-8");
+                  }
+              }
+          }
+          FIM
+          cat > build.gradle <<'FIM'
+          plugins { id "com.android.application" version "8.11.1" apply false }
+          FIM
+          cat > gradle.properties <<'FIM'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          FIM
+          cat > settings.gradle <<'FIM'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "DxTela"
+          include ":app"
+          FIM
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DxTela-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
